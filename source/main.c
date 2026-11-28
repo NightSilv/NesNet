@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <ctype.h>
 
 #include "libretro.h"
 
@@ -2268,7 +2269,7 @@ static void hr_head(const char *sub)
     hr_rect(70, 52, 82, 144, HC_RED, 256);
     x += hr_text(x, base, "NES", FS_X, HC_WHITE, 4);
     x += hr_text(x, base, "NET", FS_X, HC_RED, 4);
-    hr_text(x + 16, base + 4, "v1.9.9", FS_S, HC_DIM, 2);
+    hr_text(x + 16, base + 4, "v1.9.10", FS_S, HC_DIM, 2);
     if (sub) hr_text(98, 172, sub, FS_M, HC_DIM, 2);
 }
 
@@ -3546,6 +3547,90 @@ static int read_whole_file(const char *path, uint8_t **buf, size_t *size)
     return 1;
 }
 
+static int ci_inflate(const uint8_t *in, size_t inlen, uint8_t *out, size_t outlen);     /* definido mas abajo (lector de PNG) */
+
+/* ---- v1.9.10: ROMs dentro de un .zip (igual que Katari v0.2.1). Se usa la primera entrada .nes / .unf / .unif (sin cifrar,
+ * guardada o deflate). El CRC con el que se emparejan las dos consolas es el de la ROM de dentro: un .zip y la misma ROM suelta
+ * son el mismo juego online (y comparten saves y estados). ---- */
+#define ZIP_MAX_FILE (9u * 1024u * 1024u)
+static uint32_t zp_u16(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+static uint32_t zp_u32(const uint8_t *p) { return zp_u16(p) | (zp_u16(p + 2) << 16); }
+static int zp_ext_is(const char *n, size_t len, const char *ext)
+{
+    size_t el = strlen(ext), i;
+    if (len < el + 2 || n[len - el - 1] != '.') return 0;
+    for (i = 0; i < el; i++) if (tolower((unsigned char)n[len - el + i]) != ext[i]) return 0;
+    return 1;
+}
+static int zp_rom_ext(const char *n, size_t len) { return zp_ext_is(n, len, "nes") || zp_ext_is(n, len, "unf") || zp_ext_is(n, len, "unif"); }
+/* busca la entrada de la ROM; devuelve 1 y deja la posicion de sus datos, tamanos, metodo y CRC32 */
+static int zip_find(const uint8_t *z, size_t n, size_t *dpos, size_t *csize, size_t *usize, int *method, uint32_t *crc, char *inner, size_t icap)
+{
+    size_t i, lo, cdo, p;
+    uint32_t cnt, k;
+    if (n < 22) return 0;
+    lo = n > 65557 ? n - 65557 : 0;
+    for (i = n - 22 + 1; i-- > lo; ) if (zp_u32(z + i) == 0x06054b50u) break;
+    if (i + 1 == lo || zp_u32(z + i) != 0x06054b50u) return 0;
+    cnt = zp_u16(z + i + 10); cdo = zp_u32(z + i + 16);
+    p = cdo;
+    for (k = 0; k < cnt; k++) {
+        uint32_t flags, meth, comp, unc, nl, el, cl, lho, c32;
+        size_t ldn, lde;
+        if (p + 46 > n || zp_u32(z + p) != 0x02014b50u) return 0;
+        flags = zp_u16(z + p + 8); meth = zp_u16(z + p + 10); c32 = zp_u32(z + p + 16);
+        comp = zp_u32(z + p + 20); unc = zp_u32(z + p + 24);
+        nl = zp_u16(z + p + 28); el = zp_u16(z + p + 30); cl = zp_u16(z + p + 32); lho = zp_u32(z + p + 42);
+        if (p + 46 + nl > n) return 0;
+        if (!(flags & 1) && (meth == 0 || meth == 8) && unc >= 32 && unc <= 8u * 1024u * 1024u &&
+            zp_rom_ext((const char *)z + p + 46, nl) && (!inner || nl < icap)) {
+            if ((size_t)lho + 30 > n || zp_u32(z + lho) != 0x04034b50u) return 0;
+            ldn = zp_u16(z + lho + 26); lde = zp_u16(z + lho + 28);
+            *dpos = (size_t)lho + 30 + ldn + lde;
+            if (*dpos > n || comp > n - *dpos) return 0;
+            *csize = comp; *usize = unc; *method = (int)meth; *crc = c32;
+            if (inner) {
+                const char *nm = (const char *)z + p + 46;
+                size_t b = nl;
+                while (b > 0 && nm[b - 1] != '/' && nm[b - 1] != '\\') b--;
+                memcpy(inner, nm + b, nl - b); inner[nl - b] = 0;
+            }
+            return 1;
+        }
+        p += 46 + nl + el + cl;
+    }
+    return 0;
+}
+static int path_is_zip(const char *path)
+{
+    size_t n = strlen(path);
+    return zp_ext_is(path, n, "zip");
+}
+/* lee una ROM: archivo normal o la ROM de dentro de un .zip. inner (opcional) recibe el nombre del archivo de dentro. */
+static int read_rom_file(const char *path, uint8_t **buf, size_t *size, char *inner, size_t icap)
+{
+    uint8_t *z = NULL, *out;
+    size_t zn = 0, dpos, cs, us;
+    int meth, ok = 0;
+    uint32_t c32;
+    char nm[300];
+    if (inner && icap) inner[0] = 0;
+    if (!path_is_zip(path)) return read_whole_file(path, buf, size);
+    if (!read_whole_file(path, &z, &zn)) return 0;
+    if (zn > ZIP_MAX_FILE || !zip_find(z, zn, &dpos, &cs, &us, &meth, &c32, nm, sizeof nm)) { free(z); logf_("zip: %s no trae una ROM de NES valida", path); return 0; }
+    out = (uint8_t *)malloc(us);
+    if (out) {
+        if (meth == 0) { if (cs == us) { memcpy(out, z + dpos, us); ok = 1; } }
+        else ok = (ci_inflate(z + dpos, cs, out, us) == 0);
+        if (ok && crc32_buf(out, us) != c32) { ok = 0; logf_("zip: CRC de %s no coincide (zip danado)", nm); }
+    }
+    free(z);
+    if (!ok) { free(out); logf_("zip: no pude descomprimir %s", path); return 0; }
+    *buf = out; *size = us;
+    if (inner && icap) snprintf(inner, icap, "%s", nm);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Selector de ROMs (v1.7): USRDIR/roms/, reconocidas por su cabecera  */
 /* ------------------------------------------------------------------ */
@@ -3577,6 +3662,7 @@ static int is_nes_file(const char *path)
     FILE *f;
     int ok = 0;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (path_is_zip(path)) return st.st_size >= 100 && (unsigned long long)st.st_size <= ZIP_MAX_FILE;   /* v1.9.10: .zip con una ROM dentro */
     if (st.st_size < 32 || st.st_size > 8 * 1024 * 1024) return 0;
     f = fopen(path, "rb");
     if (!f) return 0;
@@ -3609,6 +3695,17 @@ static void roms_scan(void)
             g_roms[g_nroms].size = stat(path, &st) == 0 ? (uint32_t)st.st_size : 0;
             g_roms[g_nroms].crc = 0;
             g_roms[g_nroms].has_crc = 0;
+            if (path_is_zip(path)) {              /* v1.9.10: el tamano que se muestra y se compara es el de la ROM de dentro */
+                uint8_t *zb = NULL;
+                size_t zn = 0, dp, cs, us;
+                int me, okz = 0;
+                uint32_t c32;
+                if (read_whole_file(path, &zb, &zn)) {
+                    if (zip_find(zb, zn, &dp, &cs, &us, &me, &c32, NULL, 0)) { g_roms[g_nroms].size = (uint32_t)us; okz = 1; }
+                    free(zb);
+                }
+                if (!okz) { logf_("roms: %s no trae una ROM de NES dentro: no se lista", e->d_name); continue; }
+            }
         }
         g_nroms++;
     }
@@ -3623,13 +3720,15 @@ static int rom_load(int idx)
     char path[420];
     uint8_t *buf = NULL;
     size_t sz = 0;
+    char inner[300];
     snprintf(path, sizeof path, "%s/roms/%s", g_dir, g_roms[idx].name);
-    if (!read_whole_file(path, &buf, &sz)) { logf_("roms: no pude leer %s", path); return 0; }
+    if (!read_rom_file(path, &buf, &sz, inner, sizeof inner)) { logf_("roms: no pude leer %s", path); return 0; }
     free(g_rom);
     g_rom = buf;
     g_romsz = sz;
     g_romcrc = crc32_buf(g_rom, g_romsz);
-    snprintf(g_cfg.rom, sizeof g_cfg.rom, "%s", path);
+    if (inner[0]) { snprintf(g_cfg.rom, sizeof g_cfg.rom, "%s/roms/%s", g_dir, inner); logf_("roms: ROM dentro del zip: %s", inner); }
+    else snprintf(g_cfg.rom, sizeof g_cfg.rom, "%s", path);
     snprintf(g_rom_name, sizeof g_rom_name, "%s", g_roms[idx].name);
     logf_("ROM elegida: %s  %u bytes  crc32=%08X", g_rom_name, (unsigned)g_romsz, (unsigned)g_romcrc);
     return 1;
@@ -4752,14 +4851,26 @@ static uint32_t g_maxframes;              /* 0 = sin limite (solo la version de 
 static int      g_desyncs;
 static uint32_t g_first_desync;
 
+/* v1.9.10: al cerrar el menu R3 (p. ej. la X de "si, cargar estado"), los BOTONES que sigan apretados no llegan al juego hasta
+ * soltarlos (si no, el personaje salta al volver). Las flechas no se bloquean. Es solo entrada local: la red no cambia. */
+static uint16_t g_swallow[2];
+static int      g_swallow_arm;             /* bit 0 = mando 1, bit 1 = mando 2: armar en la proxima lectura */
+static uint16_t swallow_filter(int port, uint16_t b)
+{
+    int p = port ? 1 : 0;
+    if (g_swallow_arm & (1 << p)) { g_swallow[p] = (uint16_t)(b & ~(NB_UP | NB_DOWN | NB_LEFT | NB_RIGHT)); g_swallow_arm &= ~(1 << p); }
+    g_swallow[p] &= b;
+    return (uint16_t)(b & ~g_swallow[p]);
+}
+
 static uint16_t local_bits(int port, int slot, uint32_t frame)
 {
 #ifdef NESNET_HOST
     (void)port;
-    return script_input(slot, frame);
+    return swallow_filter(slot, script_input(slot, frame));
 #else
     (void)slot; (void)frame;
-    return pad_nes_bits(port);
+    return swallow_filter(port, pad_nes_bits(port));
 #endif
 }
 
@@ -4822,7 +4933,14 @@ enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT };
  *   v1.9.4: el HOST en online tiene tambien GUARDAR ESTADO / CARGAR ESTADO (6 ranuras, las mismas que en SOLO); el invitado no.
  * Reiniciar, salir, cargar y sobreescribir piden confirmar con X.
  * Devuelve 0 = seguir jugando, 1 = salir, 2 = reiniciar, 3 = cambiar de juego, 10+n = guardar en la ranura n, 20+n = cargar la ranura n (n = 0..STATE_SLOTS-1). */
+static int solo_menu_inner(int online, int host);
 static int solo_menu(int online, int host)
+{
+    int r = solo_menu_inner(online, host);
+    g_swallow_arm = 3;                      /* v1.9.10: al cerrar el menu, los botones que sigan apretados no llegan al juego */
+    return r;
+}
+static int solo_menu_inner(int online, int host)
 {
     int kinds[6], nk = 0, sel = 0, r = -1, confirm = -1, x, y, i;
     int st = !online || host;                 /* v1.9.4: online, solo el HOST ve guardar/cargar estado */
@@ -5062,7 +5180,7 @@ static int rom_find_crc(uint32_t crc, uint32_t size, char *name_out)
         uint32_t c;
         if (g_roms[i].size != size) continue;
         snprintf(rp, sizeof rp, "%s/roms/%s", g_dir, g_roms[i].name);
-        if (!read_whole_file(rp, &b, &bs)) continue;
+        if (!read_rom_file(rp, &b, &bs, NULL, 0)) continue;
         c = crc32_buf(b, bs);
         free(b);
         if (c == crc && bs == size) { snprintf(name_out, ROM_NAMELEN, "%s", g_roms[i].name); return 1; }
@@ -5441,10 +5559,10 @@ static uint16_t local_bits4(int role, uint32_t frame)
 {
 #ifdef NESNET_HOST
     int base = role == 1 ? 2 : 0;           /* pruebas: host = jugadores 0 y 1, cliente = jugadores 2 y 3 */
-    return (uint16_t)(script_input(base, frame) | (script_input(base + 1, frame) << 8));
+    return (uint16_t)((swallow_filter(0, script_input(base, frame)) & 0xFF) | ((swallow_filter(1, script_input(base + 1, frame)) & 0xFF) << 8));
 #else
     (void)role; (void)frame;
-    return (uint16_t)((pad_nes_bits(0) & 0xFF) | ((pad_nes_bits(1) & 0xFF) << 8));
+    return (uint16_t)((swallow_filter(0, pad_nes_bits(0)) & 0xFF) | ((swallow_filter(1, pad_nes_bits(1)) & 0xFF) << 8));
 #endif
 }
 
@@ -5688,7 +5806,7 @@ static void ui_show(const char *l1, const char *l2, const char *l3)
         return;
     }
     ui_clear();
-    ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+    ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
     if (l1) ui_center(90, l1, 1, 0xFFFFFFFF);
     if (l2) ui_center(110, l2, 1, 0xFFC0C0FF);
     if (l3) ui_center(130, l3, 1, 0xFFC0C0FF);
@@ -6171,7 +6289,7 @@ static int cv_ceq(const char *a, const char *b, size_t n)     /* n caracteres ig
 static size_t rom_base_len(const char *name)
 {
     size_t n = strlen(name);
-    if (n > 4 && name[n - 4] == '.' && cv_ceq(name + n - 3, "nes", 3)) return n - 4;
+    if (n > 4 && name[n - 4] == '.' && (cv_ceq(name + n - 3, "nes", 3) || cv_ceq(name + n - 3, "zip", 3))) return n - 4;   /* v1.9.10: tambien .zip */
     return n;
 }
 static void rom_title(char *dst, size_t cap, const char *name)
@@ -6292,7 +6410,7 @@ static int ui_rom_select(int pick_only)
                 size_t bs = 0;
                 char rp[420];
                 snprintf(rp, sizeof rp, "%s/roms/%s", g_dir, g_roms[sel].name);
-                if (read_whole_file(rp, &b, &bs)) {
+                if (read_rom_file(rp, &b, &bs, NULL, 0)) {
                     g_pick_crc = crc32_buf(b, bs); g_pick_size = (uint32_t)bs;
                     snprintf(g_pick_name, sizeof g_pick_name, "%s", g_roms[sel].name);
                     free(b);
@@ -6319,7 +6437,7 @@ static int ui_rom_select(int pick_only)
                 size_t bs = 0;
                 char rp[420];
                 snprintf(rp, sizeof rp, "%s/roms/%s", g_dir, g_roms[sel].name);
-                if (read_whole_file(rp, &b, &bs)) { g_roms[sel].crc = crc32_buf(b, bs); g_roms[sel].has_crc = 1; free(b); }
+                if (read_rom_file(rp, &b, &bs, NULL, 0)) { g_roms[sel].crc = crc32_buf(b, bs); g_roms[sel].has_crc = 1; free(b); }
             }
         }
         if (hr_usable()) {
@@ -6331,7 +6449,7 @@ static int ui_rom_select(int pick_only)
                 hr_panel(70, 130, 1210, 400);
                 hr_text(110, 200, "NO HAY ROMS EN LA CARPETA:", FS_L, HC_WHITE, 2);
                 hr_text(110, 250, "NESN00001/USRDIR/roms", FS_L, HC_YEL, 2);
-                hr_text(110, 310, "Pon ahí tus ROMs de NES y vuelve a entrar aquí.", FS_M, HC_DIM, 2);
+                hr_text(110, 310, "Pon ahí tus ROMs de NES (.nes o .zip) y vuelve a entrar aquí.", FS_M, HC_DIM, 2);
                 hr_hints(hh0, 1);
             } else {
                 snprintf(line, sizeof line, "%d / %d", sel + 1, g_nroms);
@@ -6905,7 +7023,7 @@ static int ui_menu(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         if (g_rom) {
             fit_name(nm, sizeof nm, g_rom_name, 34);
@@ -6963,7 +7081,7 @@ static int ui_menu4(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
         ui_center(46, "MULTIJUGADOR DE 4 (FOUR SCORE)", 1, 0xFFC0C0FF);
         ui_center(66, "HOST: MANDOS 1 Y 2", 1, 0xFF80FF80);
         ui_center(80, "EL QUE SE UNE: MANDOS 3 Y 4", 1, 0xFF80FF80);
@@ -7038,7 +7156,7 @@ static int ui_enter_code(char *out)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
         ui_center(60, "ESCRIBE EL CODIGO DEL HOST", 1, 0xFFFFFFFF);
         for (i = 0; i < 10; i++) {
             char c[2] = { (char)('0' + d[i]), 0 };
@@ -7144,7 +7262,7 @@ static int run_host_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
         ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -7295,7 +7413,7 @@ static int run_host4_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
         ui_center(64, "SALA DE 4 - TU CODIGO:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -7401,7 +7519,7 @@ static void app_prepare(const char *argv0)
         rename(p, q);                     /* conserva el log de la vez anterior */
         g_log = fopen(p, "w");
     }
-    logf_("NesNet v1.9.9 (barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
+    logf_("NesNet v1.9.10 (ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
     opts_load();                          /* v1.8.2: pantalla y mandos guardados en opciones.txt */
@@ -7539,7 +7657,7 @@ int main(int argc, char **argv)
         static const char *items[3] = { "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "SOLO - 2 MANDOS" };
         int i;
         ui_clear();
-        ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         for (i = 0; i < 3; i++) {
             char line[40];
@@ -7552,7 +7670,7 @@ int main(int argc, char **argv)
             code_encode(((uint32_t)181 << 24) | (45u << 16) | (200u << 8) | 17u, 7777, code);
             if (hr_usable()) hr_room_screen("SALA DE 4 (HOST)", code, "puerto 7777", "UPNP: PUERTO ABIERTO", 0xFF80FF80u); else {
             ui_clear();
-            ui_center(20, "NESNET V1.9.9", 2, 0xFFFFD040);
+            ui_center(20, "NESNET V1.9.10", 2, 0xFFFFD040);
             ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
             { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
             ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
