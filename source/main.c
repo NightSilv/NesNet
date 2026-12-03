@@ -2303,7 +2303,7 @@ static void hr_head(const char *sub)
     hr_rect(70, 52, 82, 144, HC_RED, 256);
     x += hr_text(x, base, "NES", FS_X, HC_WHITE, 4);
     x += hr_text(x, base, "NET", FS_X, HC_RED, 4);
-    hr_text(x + 16, base + 4, "v2.1", FS_S, HC_DIM, 2);
+    hr_text(x + 16, base + 4, "v2.2", FS_S, HC_DIM, 2);
     if (sub) hr_text(98, 172, sub, FS_M, HC_DIM, 2);
 }
 
@@ -3767,7 +3767,28 @@ static int rom_load(int idx)
     g_rom = buf;
     g_romsz = sz;
     g_romcrc = crc32_buf(g_rom, g_romsz);
-    if (inner[0]) { snprintf(g_cfg.rom, sizeof g_cfg.rom, "%s/roms/%s", g_dir, inner); logf_("roms: ROM dentro del zip: %s", inner); }
+    if (inner[0]) {
+        /* v2.2: el nucleo FCEUmm lee la ROM del ARCHIVO de la ruta que se le da (no del buffer): la ROM de dentro del .zip se escribe
+         * como archivo real en <USRDIR>/cache/ y esa es la ruta que ve el nucleo. Asi el .zip funciona solo, sin la .nes suelta. */
+        char cdir[420], safe[300], cpath[760];
+        size_t i;
+        FILE *cf;
+        snprintf(safe, sizeof safe, "%s", inner);
+        for (i = 0; safe[i]; i++) if (safe[i] == '/' || safe[i] == '\\') safe[i] = '_';
+        snprintf(cdir, sizeof cdir, "%s/cache", g_dir);
+        mkdir(cdir, 0777);
+        snprintf(cpath, sizeof cpath, "%s/%s", cdir, safe);
+        cf = fopen(cpath, "wb");
+        if (cf && fwrite(g_rom, 1, g_romsz, cf) == g_romsz) {
+            fclose(cf);
+            snprintf(g_cfg.rom, sizeof g_cfg.rom, "%s", cpath);
+            logf_("roms: ROM dentro del zip: %s (copiada a %s para el nucleo)", inner, cpath);
+        } else {
+            if (cf) fclose(cf);
+            snprintf(g_cfg.rom, sizeof g_cfg.rom, "%s/roms/%s", g_dir, inner);
+            logf_("AVISO: roms: no pude escribir %s (errno=%d): el zip solo funcionara si la .nes suelta esta en roms", cpath, errno);
+        }
+    }
     else snprintf(g_cfg.rom, sizeof g_cfg.rom, "%s", path);
     snprintf(g_rom_name, sizeof g_rom_name, "%s", g_roms[idx].name);
     logf_("ROM elegida: %s  %u bytes  crc32=%08X", g_rom_name, (unsigned)g_romsz, (unsigned)g_romcrc);
@@ -6081,7 +6102,7 @@ static void ui_show(const char *l1, const char *l2, const char *l3)
         return;
     }
     ui_clear();
-    ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+    ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
     if (l1) ui_center(90, l1, 1, 0xFFFFFFFF);
     if (l2) ui_center(110, l2, 1, 0xFFC0C0FF);
     if (l3) ui_center(130, l3, 1, 0xFFC0C0FF);
@@ -7345,7 +7366,7 @@ static void shots_to_usb(char *l1, char *l2, size_t cap)
     int i, k = 0, total, ok = 0, bad = 0, only = sh_nmarks() > 0;
     total = only ? sh_nmarks() : g_sh_n;
     if (g_sh_n == 0) { snprintf(l1, cap, "NO HAY CAPTURAS PARA COPIAR"); l2[0] = 0; return; }
-    if (!usb_find(usb, sizeof usb)) { snprintf(l1, cap, "NO ENCONTRÉ NINGÚN USB"); snprintf(l2, cap, "Conecta un USB (FAT32) a la PS3 y vuelve a intentar."); return; }
+    if (!usb_find(usb, sizeof usb)) { snprintf(l1, cap, "NO ENCONTRÉ NINGÚN USB"); snprintf(l2, cap, "Conecta un USB (FAT32) y reintenta."); return; }
     snprintf(dir, sizeof dir, "%s/NesNet", usb);
     mkdir(dir, 0777);
     snprintf(dir, sizeof dir, "%s/NesNet/screenshots", usb);
@@ -7747,7 +7768,7 @@ static int ui_menu(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         if (g_rom) {
             fit_name(nm, sizeof nm, g_rom_name, 34);
@@ -7805,7 +7826,7 @@ static int ui_menu4(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(46, "MULTIJUGADOR DE 4 (FOUR SCORE)", 1, 0xFFC0C0FF);
         ui_center(66, "HOST: MANDOS 1 Y 2", 1, 0xFF80FF80);
         ui_center(80, "EL QUE SE UNE: MANDOS 3 Y 4", 1, 0xFF80FF80);
@@ -7880,7 +7901,7 @@ static int ui_enter_code(char *out)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(60, "ESCRIBE EL CODIGO DEL HOST", 1, 0xFFFFFFFF);
         for (i = 0; i < 10; i++) {
             char c[2] = { (char)('0' + d[i]), 0 };
@@ -7986,7 +8007,7 @@ static int run_host_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8137,7 +8158,7 @@ static int run_host4_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(64, "SALA DE 4 - TU CODIGO:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8243,7 +8264,7 @@ static void app_prepare(const char *argv0)
         rename(p, q);                     /* conserva el log de la vez anterior */
         g_log = fopen(p, "w");
     }
-    logf_("NesNet v2.1 (captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
+    logf_("NesNet v2.2 (los .zip se leen solos sin la .nes suelta; mensaje del USB completo; captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
     opts_load();                          /* v1.8.2: pantalla y mandos guardados en opciones.txt */
@@ -8381,7 +8402,7 @@ int main(int argc, char **argv)
         static const char *items[3] = { "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "SOLO - 2 MANDOS" };
         int i;
         ui_clear();
-        ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         for (i = 0; i < 3; i++) {
             char line[40];
@@ -8394,7 +8415,7 @@ int main(int argc, char **argv)
             code_encode(((uint32_t)181 << 24) | (45u << 16) | (200u << 8) | 17u, 7777, code);
             if (hr_usable()) hr_room_screen("SALA DE 4 (HOST)", code, "puerto 7777", "UPNP: PUERTO ABIERTO", 0xFF80FF80u); else {
             ui_clear();
-            ui_center(20, "NESNET V2.1", 2, 0xFFFFD040);
+            ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
             ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
             { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
             ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
