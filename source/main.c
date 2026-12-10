@@ -2303,7 +2303,7 @@ static void hr_head(const char *sub)
     hr_rect(70, 52, 82, 144, HC_RED, 256);
     x += hr_text(x, base, "NES", FS_X, HC_WHITE, 4);
     x += hr_text(x, base, "NET", FS_X, HC_RED, 4);
-    hr_text(x + 16, base + 4, "v2.4", FS_S, HC_DIM, 2);
+    hr_text(x + 16, base + 4, "v2.5", FS_S, HC_DIM, 2);
     if (sub) hr_text(98, 172, sub, FS_M, HC_DIM, 2);
 }
 
@@ -3518,7 +3518,7 @@ static bool env_cb(unsigned cmd, void *data)
     }
 }
 
-static int g_lcrop_run, g_lcrop_on;         /* v2.4: cuadros seguidos con la franja izquierda toda oscura / recorte de lados activo */
+static int g_lcrop_run, g_lcrop_on, g_lcrop_off;   /* v2.5: cuadros seguidos con la franja izquierda toda oscura / recorte de lados activo */
 static uint32_t g_lcrop_c;
 static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 {
@@ -3549,23 +3549,36 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
     }
     for (y = 0; y < SCR_W * SCR_H; y++) hsh = fnv_u32(hsh, g_fb[y]);
     g_frame_crc = hsh;                      /* el hash se toma de la imagen COMPLETA del nucleo: el recorte de abajo no lo cambia */
-    /* v2.4: franjas de los lados. Muchos juegos de NES (Flintstones: Rescue of Dino & Hoppy, Magic Darts...) apagan a proposito los
+    /* v2.5: franjas de los lados. Muchos juegos de NES (Flintstones: Rescue of Dino & Hoppy, Magic Darts...) apagan a proposito los
      * 8 pixeles de la izquierda (el chip de video los pinta con el color de fondo) y dibujan el mundo nuevo justo fuera de la
-     * pantalla por la derecha; la TV de antes lo cortaba con el overscan. Si la franja izquierda es del MISMO color oscuro en todas
-     * las lineas durante 60 cuadros seguidos, se detecta ese tipo de juego y desde entonces (hasta cargar otro juego) se pintan
-     * del color de fondo los 8 pixeles de cada lado: imagen igual de grande y en su sitio, con 8 pixeles oscuros a cada lado,
-     * sin estirar nada. Solo afecta a lo que se ve y a las capturas; no entra en el hash ni en lo que se manda por la red. */
+     * pantalla por la derecha; la TV de antes lo cortaba con el overscan. Se detecta SOLO ese caso: la franja izquierda es del MISMO
+     * color oscuro en las 240 lineas Y a la vez los 8 pixeles pegados a ella tienen dibujo en la mayoria de las lineas (una pantalla
+     * negra, un fundido o un menu con el texto en el centro NO cuentan), durante 60 cuadros seguidos. Entonces se pintan del color de
+     * fondo los 8 pixeles de cada lado (imagen igual de grande y en su sitio, sin estirar nada). Vuelve a la imagen completa si la
+     * franja izquierda muestra dibujo 30 cuadros seguidos (el juego dejo de apagarla). Solo afecta a lo que se ve y a las capturas;
+     * no entra en el hash ni en lo que se manda por la red. */
     if (w == SCR_W && ox == 0 && h >= 192) {
         uint32_t c0 = g_fb[oy * SCR_W];                      /* color de la franja (el de fondo del juego) */
-        int allblack = ((c0 >> 16) & 255) <= 40 && ((c0 >> 8) & 255) <= 40 && (c0 & 255) <= 40;   /* oscuro: negro o casi (FCEUmm pinta el 0F como 101010) */
-        for (y = 0; y < h && allblack && !g_lcrop_on; y++) {
+        int dark = ((c0 >> 16) & 255) <= 40 && ((c0 >> 8) & 255) <= 40 && (c0 & 255) <= 40;   /* oscuro: negro o casi (FCEUmm pinta el 0F como 101010) */
+        int uniform = dark, adj = 0;
+        for (y = 0; y < h; y++) {
             const uint32_t *p = &g_fb[(oy + y) * SCR_W];
-            for (x = 0; x < 8; x++) if (p[x] != c0) { allblack = 0; break; }
+            int ln = 0;
+            for (x = 0; x < 8 && uniform; x++) if (p[x] != c0) uniform = 0;
+            for (x = 8; x < 16; x++) {
+                uint32_t c = p[x];
+                if (((c >> 16) & 255) > 40 || ((c >> 8) & 255) > 40 || (c & 255) > 40) { ln = 1; break; }
+            }
+            adj += ln;
+            if (!uniform && !g_lcrop_on) break;
         }
         if (!g_lcrop_on) {
-            if (allblack) { if (g_lcrop_run < 1000000) g_lcrop_run++; }
+            if (uniform && adj * 10 >= h * 6) { if (g_lcrop_run < 1000000) g_lcrop_run++; }
             else g_lcrop_run = 0;
-            if (g_lcrop_run >= 60) { g_lcrop_on = 1; g_lcrop_c = c0; }
+            if (g_lcrop_run >= 60) { g_lcrop_on = 1; g_lcrop_c = c0; g_lcrop_off = 0; }
+        } else {
+            if (uniform) { g_lcrop_off = 0; g_lcrop_c = c0; }
+            else if (++g_lcrop_off >= 30) { g_lcrop_on = 0; g_lcrop_run = 0; g_lcrop_off = 0; }
         }
         if (g_lcrop_on) {
             for (y = 0; y < h; y++) {
@@ -3573,7 +3586,7 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
                 for (x = 0; x < 8; x++) { p[x] = g_lcrop_c; p[SCR_W - 1 - x] = g_lcrop_c; }
             }
         }
-    } else { g_lcrop_run = 0; }
+    } else { g_lcrop_run = 0; g_lcrop_on = 0; }
 }
 
 static void audio_cb(int16_t l, int16_t r) { int16_t s2[2]; s2[0] = l; s2[1] = r; au_push(s2, 1); }
@@ -3841,7 +3854,7 @@ static int core_load(void)
     gi.path = g_cfg.rom;
     gi.data = g_rom;
     gi.size = g_romsz;
-    g_lcrop_run = 0; g_lcrop_on = 0;           /* v2.4: juego nuevo, se vuelve a detectar */
+    g_lcrop_run = 0; g_lcrop_on = 0; g_lcrop_off = 0;   /* v2.5: juego nuevo, se vuelve a detectar */
     if (!retro_load_game(&gi)) { g_err = "EL NUCLEO NO PUDO CARGAR LA ROM"; return 0; }
     retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
     retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
@@ -3866,7 +3879,7 @@ static int core_load4(void)
     gi.path = g_cfg.rom;
     gi.data = g_rom;
     gi.size = g_romsz;
-    g_lcrop_run = 0; g_lcrop_on = 0;           /* v2.4: juego nuevo, se vuelve a detectar */
+    g_lcrop_run = 0; g_lcrop_on = 0; g_lcrop_off = 0;   /* v2.5: juego nuevo, se vuelve a detectar */
     if (!retro_load_game(&gi)) { g_err = "EL NUCLEO NO PUDO CARGAR LA ROM"; return 0; }
     retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
     retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
@@ -6131,7 +6144,7 @@ static void ui_show(const char *l1, const char *l2, const char *l3)
         return;
     }
     ui_clear();
-    ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+    ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
     if (l1) ui_center(90, l1, 1, 0xFFFFFFFF);
     if (l2) ui_center(110, l2, 1, 0xFFC0C0FF);
     if (l3) ui_center(130, l3, 1, 0xFFC0C0FF);
@@ -7797,7 +7810,7 @@ static int ui_menu(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         if (g_rom) {
             fit_name(nm, sizeof nm, g_rom_name, 34);
@@ -7855,7 +7868,7 @@ static int ui_menu4(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
         ui_center(46, "MULTIJUGADOR DE 4 (FOUR SCORE)", 1, 0xFFC0C0FF);
         ui_center(66, "HOST: MANDOS 1 Y 2", 1, 0xFF80FF80);
         ui_center(80, "EL QUE SE UNE: MANDOS 3 Y 4", 1, 0xFF80FF80);
@@ -7930,7 +7943,7 @@ static int ui_enter_code(char *out)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
         ui_center(60, "ESCRIBE EL CODIGO DEL HOST", 1, 0xFFFFFFFF);
         for (i = 0; i < 10; i++) {
             char c[2] = { (char)('0' + d[i]), 0 };
@@ -8036,7 +8049,7 @@ static int run_host_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
         ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8187,7 +8200,7 @@ static int run_host4_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
         ui_center(64, "SALA DE 4 - TU CODIGO:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8293,7 +8306,7 @@ static void app_prepare(const char *argv0)
         rename(p, q);                     /* conserva el log de la vez anterior */
         g_log = fopen(p, "w");
     }
-    logf_("NesNet v2.4 (franjas de los lados tapadas solas en juegos como Flintstones; los .zip se leen solos sin la .nes suelta; mensaje del USB completo; captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
+    logf_("NesNet v2.5 (franjas de los lados tapadas solas en juegos como Flintstones; los .zip se leen solos sin la .nes suelta; mensaje del USB completo; captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
     opts_load();                          /* v1.8.2: pantalla y mandos guardados en opciones.txt */
@@ -8431,7 +8444,7 @@ int main(int argc, char **argv)
         static const char *items[3] = { "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "SOLO - 2 MANDOS" };
         int i;
         ui_clear();
-        ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         for (i = 0; i < 3; i++) {
             char line[40];
@@ -8444,7 +8457,7 @@ int main(int argc, char **argv)
             code_encode(((uint32_t)181 << 24) | (45u << 16) | (200u << 8) | 17u, 7777, code);
             if (hr_usable()) hr_room_screen("SALA DE 4 (HOST)", code, "puerto 7777", "UPNP: PUERTO ABIERTO", 0xFF80FF80u); else {
             ui_clear();
-            ui_center(20, "NESNET V2.4", 2, 0xFFFFD040);
+            ui_center(20, "NESNET V2.5", 2, 0xFFFFD040);
             ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
             { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
             ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
