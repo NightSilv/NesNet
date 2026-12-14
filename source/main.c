@@ -2303,7 +2303,7 @@ static void hr_head(const char *sub)
     hr_rect(70, 52, 82, 144, HC_RED, 256);
     x += hr_text(x, base, "NES", FS_X, HC_WHITE, 4);
     x += hr_text(x, base, "NET", FS_X, HC_RED, 4);
-    hr_text(x + 16, base + 4, "v2.6", FS_S, HC_DIM, 2);
+    hr_text(x + 16, base + 4, "v2.7", FS_S, HC_DIM, 2);
     if (sub) hr_text(98, 172, sub, FS_M, HC_DIM, 2);
 }
 
@@ -3518,8 +3518,6 @@ static bool env_cb(unsigned cmd, void *data)
     }
 }
 
-static int g_lcrop_run, g_lcrop_on, g_lcrop_off;   /* v2.5: cuadros seguidos con la franja izquierda toda oscura / recorte de lados activo */
-static uint32_t g_lcrop_c;
 static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 {
     unsigned x, y, ox, oy;
@@ -3548,47 +3546,7 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
         }
     }
     for (y = 0; y < SCR_W * SCR_H; y++) hsh = fnv_u32(hsh, g_fb[y]);
-    g_frame_crc = hsh;                      /* el hash se toma de la imagen COMPLETA del nucleo: el recorte de abajo no lo cambia */
-    /* v2.5: franjas de los lados. Muchos juegos de NES (Flintstones: Rescue of Dino & Hoppy, Magic Darts...) apagan a proposito los
-     * 8 pixeles de la izquierda (el chip de video los pinta con el color de fondo) y dibujan el mundo nuevo justo fuera de la
-     * pantalla por la derecha; la TV de antes lo cortaba con el overscan. Se detecta SOLO ese caso: la franja izquierda es del MISMO
-     * color oscuro en las 240 lineas Y a la vez los 8 pixeles pegados a ella tienen dibujo en la mayoria de las lineas (una pantalla
-     * negra, un fundido o un menu con el texto en el centro NO cuentan), durante 60 cuadros seguidos. Entonces se pintan del color de
-     * fondo los 8 pixeles de cada lado (imagen igual de grande y en su sitio, sin estirar nada). Vuelve a la imagen completa si la
-     * franja izquierda muestra dibujo 30 cuadros seguidos (el juego dejo de apagarla). Solo afecta a lo que se ve y a las capturas;
-     * no entra en el hash ni en lo que se manda por la red. */
-    if (w == SCR_W && ox == 0 && h >= 192) {
-        uint32_t c0 = g_fb[oy * SCR_W];                      /* color de la franja (el de fondo del juego) */
-        int dark = ((c0 >> 16) & 255) <= 40 && ((c0 >> 8) & 255) <= 40 && (c0 & 255) <= 40;   /* oscuro: negro o casi (FCEUmm pinta el 0F como 101010) */
-        int uniform = dark, adj = 0;
-        for (y = 0; y < h; y++) {
-            const uint32_t *p = &g_fb[(oy + y) * SCR_W];
-            int ln = 0;
-            for (x = 0; x < 8 && uniform; x++) if (p[x] != c0) uniform = 0;
-            for (x = 8; x < 16; x++) {
-                uint32_t c = p[x];
-                if (((c >> 16) & 255) > 40 || ((c >> 8) & 255) > 40 || (c & 255) > 40) { ln = 1; break; }
-            }
-            adj += ln;
-            if (!uniform && !g_lcrop_on) break;
-        }
-        if (!g_lcrop_on) {
-            if (uniform && adj * 10 >= h * 6) { if (g_lcrop_run < 1000000) g_lcrop_run++; }
-            else g_lcrop_run = 0;
-            if (g_lcrop_run >= 60) { g_lcrop_on = 1; g_lcrop_c = c0; g_lcrop_off = 0; }
-        } else {
-            if (uniform) { g_lcrop_off = 0; g_lcrop_c = c0; }
-            else if (++g_lcrop_off >= 30) { g_lcrop_on = 0; g_lcrop_run = 0; g_lcrop_off = 0; }
-        }
-        if (g_lcrop_on) {
-            for (y = 0; y < h; y++) {                /* v2.6: se quitan 8 px de cada lado y los 240 del medio se estiran al ancho completo (como Katari): sin barras */
-                uint32_t *p = &g_fb[(oy + y) * SCR_W];
-                uint32_t row[SCR_W];
-                for (x = 0; x < SCR_W; x++) row[x] = p[8 + (x * (SCR_W - 16)) / SCR_W];
-                for (x = 0; x < SCR_W; x++) p[x] = row[x];
-            }
-        }
-    } else { g_lcrop_run = 0; g_lcrop_on = 0; }
+    g_frame_crc = hsh;
 }
 
 static void audio_cb(int16_t l, int16_t r) { int16_t s2[2]; s2[0] = l; s2[1] = r; au_push(s2, 1); }
@@ -3856,7 +3814,6 @@ static int core_load(void)
     gi.path = g_cfg.rom;
     gi.data = g_rom;
     gi.size = g_romsz;
-    g_lcrop_run = 0; g_lcrop_on = 0; g_lcrop_off = 0;   /* v2.5: juego nuevo, se vuelve a detectar */
     if (!retro_load_game(&gi)) { g_err = "EL NUCLEO NO PUDO CARGAR LA ROM"; return 0; }
     retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
     retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
@@ -3881,7 +3838,6 @@ static int core_load4(void)
     gi.path = g_cfg.rom;
     gi.data = g_rom;
     gi.size = g_romsz;
-    g_lcrop_run = 0; g_lcrop_on = 0; g_lcrop_off = 0;   /* v2.5: juego nuevo, se vuelve a detectar */
     if (!retro_load_game(&gi)) { g_err = "EL NUCLEO NO PUDO CARGAR LA ROM"; return 0; }
     retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
     retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
@@ -5260,7 +5216,351 @@ static void ui_keepalive(void)
 static int ui_rom_select(int pick_only);     /* v1.9.2: definido mas abajo; con pick_only = 1 solo elige (no carga) */
 static void ui_show(const char *l1, const char *l2, const char *l3);
 
-enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT };
+/* ------------------------------------------------------------------ */
+/* v2.7: trucos (solo en SOLO; online y de 4 siempre apagados: no tocan la red ni el lockstep)                           */
+/* USRDIR/cheats/<ROM sin extension>.cht (formato de RetroArch: cheatN_desc / cheatN_code / cheatN_enable)               */
+/* o <ROM>.txt (una linea por truco: CODIGO descripcion; # = comentario). Varios codigos se unen con +.                  */
+/* Codigos de FCEUmm: Game Genie (6 u 8 letras), crudo XXXX:VV o XXXX?CC:VV (con comparacion) y Pro Action Rocky (8 hex).*/
+/* Lo activado se recuerda en cheats/<ROM>.on (numeros de los trucos activos).                                           */
+/* ------------------------------------------------------------------ */
+static void fit_name(char *dst, size_t cap, const char *src, int maxc);   /* v2.7: definida mas abajo */
+#define CHT_MAX   100
+#define CHT_CODES 150
+typedef struct { char desc[80]; char code[256]; int on, valid; } Cheat;
+static Cheat g_cht[CHT_MAX];
+static int   g_cht_n;
+static int   g_cht_applied;                   /* 1 = hay trucos puestos en el nucleo */
+static char  g_cht_file[100];                 /* archivo de trucos encontrado (solo el nombre) */
+static char  g_cht_base[ROM_NAMELEN];
+
+static int cht_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'); }
+static int cht_gg_ok(char c) { return c != 0 && strchr("APZLGITYEOXUKSVN", c) != NULL; }
+static int cht_ieq(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++) {
+        int x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return 0;
+    }
+    return *a == *b;
+}
+
+/* Deja el codigo como lo entiende FCEUmm (mayusculas, sin espacios). 1 = valido.
+ *  Game Genie: 6 u 8 letras de APZLGITYEOXUKSVN. Crudo: XXXX:VV (7) o XXXX?CC:VV (10). Action Rocky: 8 cifras hex. */
+static int cht_norm(const char *in, char *out, size_t cap)
+{
+    size_t n = 0, i;
+    for (; *in && n + 1 < cap; in++) {
+        char c = *in;
+        if (c == ' ' || c == '\t' || c == '\r') continue;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        out[n++] = c;
+    }
+    out[n] = 0;
+    if (n == 6 || n == 8) {
+        int gg = 1, hx = 1;
+        for (i = 0; i < n; i++) { if (!cht_gg_ok(out[i])) gg = 0; if (!cht_hex(out[i])) hx = 0; }
+        if (gg) return 1;
+        if (n == 8 && hx) return 1;
+        return 0;
+    }
+    if (n == 7 && out[4] == ':') {
+        for (i = 0; i < 7; i++) if (i != 4 && !cht_hex(out[i])) return 0;
+        return 1;
+    }
+    if (n == 10 && out[4] == '?' && out[7] == ':') {
+        for (i = 0; i < 10; i++) if (i != 4 && i != 7 && !cht_hex(out[i])) return 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* revisa todos los codigos de un truco (unidos con +): devuelve cuantos son, o 0 si alguno no vale */
+static int cht_check(const char *code)
+{
+    char part[64], nz[64];
+    int cnt = 0;
+    const char *p = code;
+    while (*p) {
+        size_t k = 0;
+        while (*p == '+' || *p == ' ') p++;
+        if (!*p) break;
+        while (*p && *p != '+' && k + 1 < sizeof part) part[k++] = *p++;
+        part[k] = 0;
+        if (*p && *p != '+') return 0;
+        if (!cht_norm(part, nz, sizeof nz)) return 0;
+        cnt++;
+    }
+    return cnt;
+}
+
+static void cht_unquote(char *v)
+{
+    size_t n;
+    while (*v == ' ' || *v == '\t') memmove(v, v + 1, strlen(v));
+    n = strlen(v);
+    while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\r' || v[n - 1] == '\n')) v[--n] = 0;
+    if (n >= 2 && v[0] == '"' && v[n - 1] == '"') { memmove(v, v + 1, n - 2); v[n - 2] = 0; }
+}
+
+/* lee el texto 'buf' (termina en 0) como .cht (fmt 1) o .txt (fmt 0) */
+static void cht_parse(char *buf, int fmt)
+{
+    char *line = buf;
+    g_cht_n = 0;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (fmt == 1) {
+            char *eq = strchr(line, '='), key[48];
+            int idx;
+            if (eq) {
+                size_t kl = (size_t)(eq - line);
+                char *v = eq + 1;
+                if (kl >= sizeof key) kl = sizeof key - 1;
+                memcpy(key, line, kl); key[kl] = 0;
+                cht_unquote(key);
+                cht_unquote(v);
+                if (!strncmp(key, "cheat", 5) && key[5] >= '0' && key[5] <= '9') {
+                    char *us;
+                    idx = atoi(key + 5);
+                    us = strchr(key, '_');
+                    if (idx >= 0 && idx < CHT_MAX && us) {
+                        Cheat *c = &g_cht[idx];
+                        if (idx >= g_cht_n) { int j; for (j = g_cht_n; j <= idx; j++) memset(&g_cht[j], 0, sizeof g_cht[j]); g_cht_n = idx + 1; }
+                        if (!strcmp(us, "_desc")) snprintf(c->desc, sizeof c->desc, "%s", v);
+                        else if (!strcmp(us, "_code")) snprintf(c->code, sizeof c->code, "%s", v);
+                        else if (!strcmp(us, "_enable")) c->on = !strcmp(v, "true") || !strcmp(v, "1");
+                    }
+                }
+            }
+        } else {
+            char *p = line, *sp;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p && *p != '#' && *p != '\r' && g_cht_n < CHT_MAX) {
+                Cheat *c = &g_cht[g_cht_n];
+                memset(c, 0, sizeof *c);
+                sp = p;
+                while (*sp && *sp != ' ' && *sp != '\t' && *sp != '\r') sp++;
+                snprintf(c->code, sizeof c->code, "%.*s", (int)(sp - p), p);
+                snprintf(c->desc, sizeof c->desc, "%s", sp);
+                cht_unquote(c->desc);
+                g_cht_n++;
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    {
+        int i;
+        for (i = 0; i < g_cht_n; i++) {
+            Cheat *c = &g_cht[i];
+            c->valid = cht_check(c->code) > 0;
+            if (!c->valid) c->on = 0;
+            if (!c->desc[0]) snprintf(c->desc, sizeof c->desc, "%s", c->code[0] ? c->code : "(sin nombre)");
+        }
+    }
+}
+
+/* busca cheats/<base>.cht o .txt (sin importar mayusculas) y lo carga; luego lo activado de <base>.on */
+static void cheats_load(void)
+{
+    char path[420];
+    DIR *d;
+    struct dirent *e;
+    int fmt = -1, i;
+    uint8_t *buf = NULL;
+    size_t bs = 0, bl;
+    g_cht_n = 0; g_cht_file[0] = 0;
+    snprintf(g_cht_base, sizeof g_cht_base, "%s", g_rom_name);
+    bl = strlen(g_cht_base);
+    while (bl > 0 && g_cht_base[bl - 1] != '.') bl--;
+    if (bl > 1) g_cht_base[bl - 1] = 0;                  /* sin la extension (.nes / .zip) */
+    snprintf(path, sizeof path, "%s/cheats", g_dir);
+    d = opendir(path);
+    if (!d) { mkdir(path, 0777); logf_("trucos: carpeta creada: %s", path); return; }
+    bl = strlen(g_cht_base);
+    while ((e = readdir(d)) != NULL) {
+        size_t n = strlen(e->d_name);
+        if (n == bl + 4 && n < sizeof g_cht_file) {
+            char t[ROM_NAMELEN];
+            if (bl >= sizeof t) continue;
+            memcpy(t, e->d_name, bl); t[bl] = 0;
+            if (!cht_ieq(t, g_cht_base)) continue;
+            if (cht_ieq(e->d_name + bl, ".cht")) { fmt = 1; memcpy(g_cht_file, e->d_name, n + 1); }
+            else if (cht_ieq(e->d_name + bl, ".txt") && fmt < 0) { fmt = 0; memcpy(g_cht_file, e->d_name, n + 1); }
+        }
+    }
+    closedir(d);
+    if (fmt < 0) { logf_("trucos: no hay cheats/%s.cht ni .txt", g_cht_base); return; }
+    snprintf(path, sizeof path, "%s/cheats/%s", g_dir, g_cht_file);
+    if (!read_whole_file(path, &buf, &bs) || bs > 1024u * 1024u) { free(buf); logf_("AVISO: trucos: no pude leer %s", path); g_cht_file[0] = 0; return; }
+    {
+        char *tx = (char *)malloc(bs + 1);
+        if (!tx) { free(buf); return; }
+        memcpy(tx, buf, bs); tx[bs] = 0;
+        free(buf);
+        cht_parse(tx, fmt);
+        free(tx);
+    }
+    /* lo que el jugador dejo activado la ultima vez (si existe, manda sobre los _enable del archivo) */
+    snprintf(path, sizeof path, "%s/cheats/%s.on", g_dir, g_cht_base);
+    buf = NULL;
+    if (read_whole_file(path, &buf, &bs)) {
+        char *tx = (char *)malloc(bs + 1);
+        if (tx) {
+            char *p = tx;
+            memcpy(tx, buf, bs); tx[bs] = 0;
+            for (i = 0; i < g_cht_n; i++) g_cht[i].on = 0;
+            while (*p) {
+                while (*p && (*p < '0' || *p > '9')) p++;
+                if (!*p) break;
+                i = atoi(p);
+                if (i >= 0 && i < g_cht_n && g_cht[i].valid) g_cht[i].on = 1;
+                while (*p >= '0' && *p <= '9') p++;
+            }
+            free(tx);
+        }
+        free(buf);
+    }
+    {
+        int nv = 0, no = 0;
+        for (i = 0; i < g_cht_n; i++) { nv += g_cht[i].valid; no += g_cht[i].on; }
+        logf_("trucos: cheats/%s: %d trucos (%d validos, %d activos)", g_cht_file, g_cht_n, nv, no);
+    }
+}
+
+static void cheats_save_on(void)
+{
+    char path[420], tmp[430];
+    FILE *f;
+    int i;
+    if (!g_cht_n) return;
+    snprintf(path, sizeof path, "%s/cheats/%s.on", g_dir, g_cht_base);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    f = fopen(tmp, "w");
+    if (!f) { logf_("AVISO: trucos: no pude guardar %s", path); return; }
+    fprintf(f, "# NesNet: trucos activos (numeros de la lista de %s)\n", g_cht_file);
+    for (i = 0; i < g_cht_n; i++) if (g_cht[i].on) fprintf(f, "%d\n", i);
+    fclose(f);
+    remove(path);
+    rename(tmp, path);
+}
+
+/* quita todos los trucos del nucleo (con el mismo juego cargado) */
+static void cheats_clear(void)
+{
+    if (g_cht_applied) { retro_cheat_reset(); g_cht_applied = 0; }
+}
+
+/* pone en el nucleo los trucos activos. Devuelve cuantos codigos. */
+static int cheats_apply(void)
+{
+    int i, idx = 0;
+    cheats_clear();
+    for (i = 0; i < g_cht_n; i++) {
+        const char *p = g_cht[i].code;
+        if (!g_cht[i].on || !g_cht[i].valid) continue;
+        while (*p && idx < CHT_CODES) {
+            char part[64], nz[64];
+            size_t k = 0;
+            while (*p == '+' || *p == ' ') p++;
+            if (!*p) break;
+            while (*p && *p != '+' && k + 1 < sizeof part) part[k++] = *p++;
+            part[k] = 0;
+            if (cht_norm(part, nz, sizeof nz)) { retro_cheat_set((unsigned)idx, true, nz); idx++; }
+        }
+    }
+    if (idx) g_cht_applied = 1;
+    logf_("trucos: %d codigos puestos en el nucleo", idx);
+    return idx;
+}
+
+/* al empezar una partida en SOLO */
+static void cheats_session_start(void)
+{
+    int i, on = 0;
+    cheats_load();
+    for (i = 0; i < g_cht_n; i++) on += g_cht[i].on;
+    if (on) { char t[48]; cheats_apply(); snprintf(t, sizeof t, "TRUCOS ACTIVOS: %d", on); toast(t); }
+}
+
+static void hr_cheats_draw(int sel, int top, int vis)
+{
+    static const HHint hh[2] = { { "X", "ACTIVAR / QUITAR", HC_BX }, { "O", "VOLVER", HC_BO } };
+    static const HHint h1[1] = { { "O", "VOLVER", HC_BO } };
+    int i, on = 0;
+    char sub[160];
+    for (i = 0; i < g_cht_n; i++) on += g_cht[i].on;
+    if (g_cht_file[0]) snprintf(sub, sizeof sub, "TRUCOS  ·  %d truco%s  ·  %d activo%s", g_cht_n, g_cht_n == 1 ? "" : "s", on, on == 1 ? "" : "s");
+    else snprintf(sub, sizeof sub, "TRUCOS  ·  solo en SOLO, online van apagados");
+    hr_head(sub);
+    hr_panel(70, 200, 1210, 640);
+    if (g_cht_n == 0) {
+        char t[200];
+        hr_textc(640, 300, "NO HAY TRUCOS PARA ESTE JUEGO", FS_L, HC_WHITE);
+        snprintf(t, sizeof t, "cheats/%s.cht", g_cht_base);
+        hr_textc(640, 370, t, FS_M, HC_YEL);
+        hr_textc(640, 430, "Formato .cht de RetroArch, con el mismo nombre de la ROM", FS_S, HC_DIM);
+        hr_textc(640, 466, "o un .txt con una línea por truco:  CÓDIGO descripción", FS_S, HC_DIM);
+        hr_textc(640, 516, "Game Genie (6 u 8 letras), XXXX:VV o 8 cifras hex", FS_S, HC_MUTE);
+        hr_hints(h1, 1);
+        return;
+    }
+    for (i = 0; i < vis && top + i < g_cht_n; i++) {
+        int k = top + i, y = 218 + i * 58, s = k == sel;
+        Cheat *c = &g_cht[k];
+        char nm[80];
+        fit_name(nm, sizeof nm, c->desc, 30);
+        hr_row2(90, y, 1100, 58, nm, NULL, s, 0);
+        if (!c->valid) hr_text(1170 - hr_tw("CÓDIGO NO VÁLIDO", FS_S), y + 34, "CÓDIGO NO VÁLIDO", FS_S, HC_AMBER, 2);
+        else hr_text(1170 - hr_tw(c->on ? "ACTIVADO" : "NO", FS_M), y + 36, c->on ? "ACTIVADO" : "NO", FS_M, c->on ? HC_GREEN : (s ? HC_WHITE : HC_MUTE), 2);
+    }
+    if (top > 0) hr_arrow(1190, 226, 1);
+    if (top + vis < g_cht_n) hr_arrow(1190, 624, 0);
+    hr_hints(hh, 2);
+}
+
+/* lista de trucos (desde el menu R2, solo SOLO). Al volver se aplican y se guardan. note = resumen para el menu. */
+static void cheats_menu(char *note, size_t cap)
+{
+    enum { VIS = 7 };
+    int sel = 0, top = 0, changed = 0, i, on = 0;
+    const char *st0 = g_stage;
+    g_stage = "trucos";
+    cheats_load();
+    ui_prime();
+    while (g_running) {
+        uint16_t e;
+        pump();
+        e = ui_edges();
+        if (e & UI_CANCEL) break;
+        if (g_cht_n > 0) {
+            if (e & UI_UP)    sel = (sel + g_cht_n - 1) % g_cht_n;
+            if (e & UI_DOWN)  sel = (sel + 1) % g_cht_n;
+            if (e & UI_LEFT)  sel = sel - VIS < 0 ? 0 : sel - VIS;
+            if (e & UI_RIGHT) sel = sel + VIS >= g_cht_n ? g_cht_n - 1 : sel + VIS;
+            if ((e & UI_OK) && g_cht[sel].valid) { g_cht[sel].on ^= 1; changed = 1; }
+            if (sel < top) top = sel;
+            if (sel >= top + VIS) top = sel - VIS + 1;
+        } else if (e & (UI_OK | UI_START)) break;
+        hr_cheats_draw(sel, top, VIS);
+        present();
+#ifdef NESNET_HOST
+        sleep_ms(16);
+#endif
+    }
+    for (i = 0; i < g_cht_n; i++) on += g_cht[i].on;
+    note[0] = 0;
+    if (changed) {
+        cheats_save_on();
+        cheats_apply();
+        snprintf(note, cap, "Trucos activos: %d", on);
+    } else if (g_cht_n) snprintf(note, cap, "Trucos activos: %d", on);
+    g_stage = st0;
+}
+
+enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT, MK_CHEATS };
 
 /* v1.9.1: menu de R2.
  *   SOLO:   CONTINUAR / GUARDAR ESTADO / CARGAR ESTADO / REINICIAR EL JUEGO / SALIR DE LA PARTIDA
@@ -5278,13 +5578,16 @@ static int solo_menu(int online, int host)
 }
 static int solo_menu_inner(int online, int host)
 {
-    int kinds[6], nk = 0, sel = 0, r = -1, confirm = -1, x, y, i;
+    int kinds[7], nk = 0, sel = 0, r = -1, confirm = -1, x, y, i;
+    char cnote[40];                           /* v2.7: resumen al volver de TRUCOS */
+    cnote[0] = 0;
     int st = !online || host;                 /* v1.9.4: online, solo el HOST ve guardar/cargar estado */
     int ex[STATE_SLOTS];
     const char *note = NULL;
     kinds[nk++] = MK_CONT;
     if (st) { kinds[nk++] = MK_SAVE; kinds[nk++] = MK_LOAD; }
     if (online && host) kinds[nk++] = MK_GAME;
+    if (!online && hr_usable()) kinds[nk++] = MK_CHEATS;     /* v2.7: trucos solo en SOLO (y con los menus nuevos) */
     kinds[nk++] = MK_RESET; kinds[nk++] = MK_EXIT;
     for (i = 0; i < STATE_SLOTS; i++) ex[i] = st ? state_exists(i) : 0;
     memcpy(g_fb_save, g_fb, sizeof g_fb);
@@ -5318,6 +5621,7 @@ static int solo_menu_inner(int online, int host)
                 else if (k == MK_SAVE) { if (ex[g_state_slot]) confirm = MK_SAVE; else r = 10 + g_state_slot; }
                 else if (k == MK_LOAD) { if (ex[g_state_slot]) confirm = MK_LOAD; else note = "ESA RANURA ESTA VACIA"; }
                 else if (k == MK_GAME) r = 3;          /* el selector de juegos hace de confirmacion (O: volver) */
+                else if (k == MK_CHEATS) { cheats_menu(cnote, sizeof cnote); g_bd_dirty = 1; ui_prime(); note = NULL; }
                 else confirm = k;
             }
         }
@@ -5346,8 +5650,8 @@ static int solo_menu_inner(int online, int host)
                 if (m3) hr_textc(640, 436, m3, FS_S, HC_DIM);
                 hr_hints(hc, 2);
             } else {
-                const char *rows[6];
-                char rl[6][48];
+                const char *rows[7];
+                char rl[7][48];
                 const char *hl = NULL;
                 for (i = 0; i < nk; i++) {
                     switch (kinds[i]) {
@@ -5355,6 +5659,7 @@ static int solo_menu_inner(int online, int host)
                     case MK_SAVE:  snprintf(rl[i], sizeof rl[i], "GUARDAR ESTADO < %d >", g_state_slot + 1); break;
                     case MK_LOAD:  snprintf(rl[i], sizeof rl[i], "CARGAR ESTADO < %d >%s", g_state_slot + 1, ex[g_state_slot] ? "" : " (vacía)"); break;
                     case MK_GAME:  snprintf(rl[i], sizeof rl[i], "CAMBIAR DE JUEGO"); break;
+                    case MK_CHEATS: snprintf(rl[i], sizeof rl[i], "TRUCOS"); break;
                     case MK_RESET: snprintf(rl[i], sizeof rl[i], "REINICIAR EL JUEGO"); break;
                     default:       snprintf(rl[i], sizeof rl[i], "SALIR DE LA PARTIDA"); break;
                     }
@@ -5365,7 +5670,8 @@ static int solo_menu_inner(int online, int host)
                 if (kinds[sel] == MK_SAVE || kinds[sel] == MK_LOAD) hl = "IZQ/DER: cambiar de ranura";
                 else if (online && kinds[sel] == MK_GAME) hl = "Se le pregunta antes a tu amigo";
                 else if (online) hl = "Reiniciar y salir: para los dos";
-                if (note) hr_text(322, 580, "Esa ranura está vacía", FS_S, HC_AMBER, 2);
+                if (cnote[0] && !note) hr_text(322, 580, cnote, FS_S, HC_GREEN, 2);
+                else if (note) hr_text(322, 580, "Esa ranura está vacía", FS_S, HC_AMBER, 2);
                 else if (hl) hr_text(322, 580, hl, FS_S, HC_DIM, 2);
                 hr_hints(hs, 2);
             }
@@ -5396,6 +5702,7 @@ static int solo_menu_inner(int online, int host)
                 case MK_SAVE:  snprintf(l, sizeof l, "GUARDAR ESTADO < %d >", g_state_slot + 1); break;
                 case MK_LOAD:  snprintf(l, sizeof l, "CARGAR ESTADO < %d >%s", g_state_slot + 1, ex[g_state_slot] ? "" : " (VACIA)"); break;
                 case MK_GAME:  snprintf(l, sizeof l, "%s", "CAMBIAR DE JUEGO"); break;
+                case MK_CHEATS: snprintf(l, sizeof l, "%s", "TRUCOS"); break;
                 case MK_RESET: snprintf(l, sizeof l, "%s", "REINICIAR EL JUEGO"); break;
                 default:       snprintf(l, sizeof l, "%s", "SALIR DE LA PARTIDA"); break;
                 }
@@ -5720,6 +6027,8 @@ static int session_loop(int role, int D, uint32_t maxframes)
     (void)exit_pressed(1, 0);               /* ignora un R2 que siga apretado desde antes */
 
     (void)shot_pressed(1, 0); g_shot_req = 0;          /* v1.9.6: lo mismo con L2 (captura) */
+    if (role == -1) cheats_session_start();            /* v2.7: trucos solo en SOLO */
+    else cheats_clear();                               /* (online / referencia: siempre sin trucos) */
 
     while (g_running && (maxframes == 0 || frame < maxframes)) {
         uint16_t p1, p2;
@@ -5870,6 +6179,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
         if (role == -1 && (frame % 300) == 0) sram_save(0);      /* v1.9: guardado de bateria cada ~5 s si cambio (solo SOLO) */
     }
 out:
+    cheats_clear();                         /* v2.7: se quitan los trucos con el mismo juego cargado */
     shot_wait();                            /* v2.1: termina de guardar la captura en curso antes de volver a los menus */
     g_ingame = 0;                           /* v1.9.3: al salir de la partida, los menus vuelven a MENU_SCREEN */
     g_ka_on = 0;
@@ -6146,7 +6456,7 @@ static void ui_show(const char *l1, const char *l2, const char *l3)
         return;
     }
     ui_clear();
-    ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+    ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
     if (l1) ui_center(90, l1, 1, 0xFFFFFFFF);
     if (l2) ui_center(110, l2, 1, 0xFFC0C0FF);
     if (l3) ui_center(130, l3, 1, 0xFFC0C0FF);
@@ -7812,7 +8122,7 @@ static int ui_menu(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         if (g_rom) {
             fit_name(nm, sizeof nm, g_rom_name, 34);
@@ -7870,7 +8180,7 @@ static int ui_menu4(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(46, "MULTIJUGADOR DE 4 (FOUR SCORE)", 1, 0xFFC0C0FF);
         ui_center(66, "HOST: MANDOS 1 Y 2", 1, 0xFF80FF80);
         ui_center(80, "EL QUE SE UNE: MANDOS 3 Y 4", 1, 0xFF80FF80);
@@ -7945,7 +8255,7 @@ static int ui_enter_code(char *out)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(60, "ESCRIBE EL CODIGO DEL HOST", 1, 0xFFFFFFFF);
         for (i = 0; i < 10; i++) {
             char c[2] = { (char)('0' + d[i]), 0 };
@@ -8051,7 +8361,7 @@ static int run_host_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8202,7 +8512,7 @@ static int run_host4_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(64, "SALA DE 4 - TU CODIGO:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8308,7 +8618,7 @@ static void app_prepare(const char *argv0)
         rename(p, q);                     /* conserva el log de la vez anterior */
         g_log = fopen(p, "w");
     }
-    logf_("NesNet v2.6 (franjas de los lados recortadas y estiradas a pantalla completa sin barras, solas en juegos como Flintstones; los .zip se leen solos sin la .nes suelta; mensaje del USB completo; captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
+    logf_("NesNet v2.7 (trucos en SOLO (carpeta cheats, menu R2); los .zip se leen solos sin la .nes suelta; mensaje del USB completo; captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
     opts_load();                          /* v1.8.2: pantalla y mandos guardados en opciones.txt */
@@ -8446,7 +8756,7 @@ int main(int argc, char **argv)
         static const char *items[3] = { "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "SOLO - 2 MANDOS" };
         int i;
         ui_clear();
-        ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         for (i = 0; i < 3; i++) {
             char line[40];
@@ -8459,7 +8769,7 @@ int main(int argc, char **argv)
             code_encode(((uint32_t)181 << 24) | (45u << 16) | (200u << 8) | 17u, 7777, code);
             if (hr_usable()) hr_room_screen("SALA DE 4 (HOST)", code, "puerto 7777", "UPNP: PUERTO ABIERTO", 0xFF80FF80u); else {
             ui_clear();
-            ui_center(20, "NESNET V2.6", 2, 0xFFFFD040);
+            ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
             ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
             { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
             ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
