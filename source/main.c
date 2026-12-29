@@ -152,6 +152,8 @@ static int      g_menu_sel;               /* v1.7: opcion marcada del menu princ
 
 static uint32_t g_fb[SCR_W * SCR_H];      /* lienzo ARGB */
 static uint16_t g_pad[4];                 /* entrada NES que ve el nucleo (v1.8: 4 puertos; el 1vs1 solo usa 0 y 1) */
+static int      g_tap;                    /* v2.9: JUEGO LOCAL: 1 = multitap (Four Score, hasta 4 mandos) para este juego */
+static int      g_tap_restart;            /* v2.9: 1 = el menu R3 cambio el multitap: hay que reiniciar el juego con la otra configuracion */
 static int      g_four;                   /* v1.8: 1 = partida de 4 jugadores (Four Score), 0 = 1vs1 como siempre */
 static unsigned g_pixfmt = RETRO_PIXEL_FORMAT_RGB565;
 static uint32_t g_frame_crc;
@@ -2678,7 +2680,7 @@ static int g_map[2][MA_COUNT] = {
     { PB_CIRCLE, PB_CROSS, PB_SELECT, PB_START, PB_NONE, PB_NONE },
     { PB_CIRCLE, PB_CROSS, PB_SELECT, PB_START, PB_NONE, PB_NONE }
 };
-static unsigned g_turbo_cnt[2][2];     /* cuadros seguidos que lleva apretado cada turbo (A, B) de cada mando */
+static unsigned g_turbo_cnt[4][2];     /* cuadros seguidos que lleva apretado cada turbo (A, B) de cada mando */
 static int      g_screen;              /* 0 = original (pixeles cuadrados, como hasta ahora), 1 = 4:3 real, 2 = 16:9 estirada */
 /* v1.9.3: la opcion de pantalla (g_screen) es solo para la imagen del JUEGO. Los menus y avisos (todo lo que se dibuja fuera de una
  * partida) usan siempre MENU_SCREEN, asi no cambian de tamano al mover ORIGINAL / 4:3 / 16:9. El ajuste de imagen (tamano y
@@ -2720,7 +2722,7 @@ static uint16_t map_nes_bits(int port, uint32_t btns, uint16_t dirs)
     if (m[MA_START] >= 0 && (btns & PB_BIT(m[MA_START]))) b |= NB_START;
     for (t = 0; t < 2; t++) {
         int id = m[MA_TA + t];
-        unsigned *c = &g_turbo_cnt[port & 1][t];
+        unsigned *c = &g_turbo_cnt[port & 3][t];   /* v2.9: un contador por mando (hasta 4) */
         if (id >= 0 && (btns & PB_BIT(id))) {
             if (((*c >> 1) & 1u) == 0) b |= (t == 0 ? NB_A : NB_B);
             *c = (*c + 1) & 0xFFFFu;
@@ -3008,7 +3010,7 @@ static u32  g_texoff[2];
 static int  g_texsel;
 static u32  g_texval[2];
 static int  g_zoom = 3;
-static padData g_pd[2];
+static padData g_pd[4];                  /* v2.9: 4 mandos (JUEGO LOCAL con multitap) */
 static uint16_t g_ui_prev;
 
 static void gpu_wait_finish(void)
@@ -5560,7 +5562,40 @@ static void cheats_menu(char *note, size_t cap)
     g_stage = st0;
 }
 
-enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT, MK_CHEATS };
+/* v2.9: JUEGO LOCAL, multitap por juego. Archivo USRDIR/multitap/<CRC32 de la ROM>.on (existe = activado para ese juego).
+ * Solo vale en el juego local; online (1 vs 1 y de 4) no mira este archivo. */
+static void tap_path(char *out, size_t cap) { snprintf(out, cap, "%s/multitap/%08X.on", g_dir, (unsigned)g_romcrc); }
+static int tap_get(void)
+{
+    char p[420];
+    FILE *f;
+    tap_path(p, sizeof p);
+    f = fopen(p, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+static void tap_set(int on)
+{
+    char p[420], d[420];
+    snprintf(d, sizeof d, "%s/multitap", g_dir);
+    mkdir(d, 0777);
+    tap_path(p, sizeof p);
+    if (on) { FILE *f = fopen(p, "wb"); if (f) { fputs("1\n", f); fclose(f); } }
+    else remove(p);
+}
+/* mandos 3 y 4 del juego local con multitap (puertos 3 y 4 de la PS3) */
+static void local_bits_extra(uint16_t *a, uint16_t *b, uint32_t frame)
+{
+#ifdef NESNET_HOST
+    *a = (uint16_t)(script_input(2, frame) & 0xFF); *b = (uint16_t)(script_input(3, frame) & 0xFF);
+#else
+    (void)frame;
+    *a = (uint16_t)(pad_nes_bits(2) & 0xFF); *b = (uint16_t)(pad_nes_bits(3) & 0xFF);
+#endif
+}
+
+enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT, MK_CHEATS, MK_TAP };
 
 /* v1.9.1: menu de R2.
  *   SOLO:   CONTINUAR / GUARDAR ESTADO / CARGAR ESTADO / REINICIAR EL JUEGO / SALIR DE LA PARTIDA
@@ -5588,6 +5623,7 @@ static int solo_menu_inner(int online, int host)
     if (st) { kinds[nk++] = MK_SAVE; kinds[nk++] = MK_LOAD; }
     if (online && host) kinds[nk++] = MK_GAME;
     if (!online && hr_usable()) kinds[nk++] = MK_CHEATS;     /* v2.7: trucos solo en SOLO (y con los menus nuevos) */
+    if (!online && hr_usable()) kinds[nk++] = MK_TAP;        /* v2.9: MULTITAP si/no, solo en el juego local */
     kinds[nk++] = MK_RESET; kinds[nk++] = MK_EXIT;
     for (i = 0; i < STATE_SLOTS; i++) ex[i] = st ? state_exists(i) : 0;
     memcpy(g_fb_save, g_fb, sizeof g_fb);
@@ -5604,6 +5640,7 @@ static int solo_menu_inner(int online, int host)
             if (e & UI_OK) {
                 if (confirm == MK_RESET) r = 2;
                 else if (confirm == MK_EXIT) r = 1;
+                else if (confirm == MK_TAP) r = 5;
                 else if (confirm == MK_SAVE) r = 10 + g_state_slot;
                 else r = 20 + g_state_slot;
             } else if (e & UI_CANCEL) confirm = -1;
@@ -5639,6 +5676,7 @@ static int solo_menu_inner(int online, int host)
                 uint32_t c2 = HC_DIM;
                 if (confirm == MK_RESET) { snprintf(l, sizeof l, "¿REINICIAR EL JUEGO?"); m2 = online ? "Se reinicia para los dos" : "Lo guardado no se borra"; if (online) c2 = HC_AMBER; }
                 else if (confirm == MK_EXIT) { snprintf(l, sizeof l, "¿SALIR DE LA PARTIDA?"); if (online) { m2 = "Termina la partida para los dos"; c2 = HC_AMBER; } }
+                else if (confirm == MK_TAP) { snprintf(l, sizeof l, g_tap ? "¿QUITAR EL MULTITAP?" : "¿ACTIVAR EL MULTITAP?"); m2 = "Se reinicia el juego"; c2 = HC_AMBER; m3 = g_tap ? "Lo guardado no se borra" : "Lo guardado no se borra. Hasta 4 mandos conectados"; }
                 else if (confirm == MK_SAVE) snprintf(l, sizeof l, "¿SOBREESCRIBIR LA RANURA %d?", g_state_slot + 1);
                 else {
                     snprintf(l, sizeof l, "¿CARGAR LA RANURA %d?", g_state_slot + 1);
@@ -5660,14 +5698,16 @@ static int solo_menu_inner(int online, int host)
                     case MK_LOAD:  snprintf(rl[i], sizeof rl[i], "CARGAR ESTADO < %d >%s", g_state_slot + 1, ex[g_state_slot] ? "" : " (vacía)"); break;
                     case MK_GAME:  snprintf(rl[i], sizeof rl[i], "CAMBIAR DE JUEGO"); break;
                     case MK_CHEATS: snprintf(rl[i], sizeof rl[i], "TRUCOS"); break;
+                    case MK_TAP:   snprintf(rl[i], sizeof rl[i], "MULTITAP: %s", g_tap ? "SÍ" : "NO"); break;
                     case MK_RESET: snprintf(rl[i], sizeof rl[i], "REINICIAR EL JUEGO"); break;
                     default:       snprintf(rl[i], sizeof rl[i], "SALIR DE LA PARTIDA"); break;
                     }
                     rows[i] = rl[i];
                 }
                 hr_text(322, 176, "MENÚ", FS_H, HC_YEL, 3);
-                hr_rows(312, 200, 656, rows, nk, sel, 0, 56);
+                hr_rows(312, 200, 656, rows, nk, sel, 0, nk > 6 ? 48 : 56);      /* v2.9: con 7 filas (juego local) van un poco mas juntas */
                 if (kinds[sel] == MK_SAVE || kinds[sel] == MK_LOAD) hl = "IZQ/DER: cambiar de ranura";
+                else if (kinds[sel] == MK_TAP) hl = "Hasta 4 mandos con Four Score (reinicia el juego)";
                 else if (online && kinds[sel] == MK_GAME) hl = "Se le pregunta antes a tu amigo";
                 else if (online) hl = "Reiniciar y salir: para los dos";
                 if (cnote[0] && !note) hr_text(322, 580, cnote, FS_S, HC_GREEN, 2);
@@ -6031,7 +6071,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
     else cheats_clear();                               /* (online / referencia: siempre sin trucos) */
 
     while (g_running && (maxframes == 0 || frame < maxframes)) {
-        uint16_t p1, p2;
+        uint16_t p1, p2, p3 = 0, p4 = 0;     /* v2.9: p3 y p4 solo con el multitap del juego local */
         pump();
         /* v1.9.2: cambio de juego: llego el cuadro de corte (se mira ANTES de mandar la entrada de este cuadro) */
         if (g_gsw.go != NO_FRAME && frame >= g_gsw.go) { g_sw_pending = 1; goto out; }
@@ -6043,6 +6083,11 @@ static int session_loop(int role, int D, uint32_t maxframes)
             /* v1.9.1: SOLO = continuar / guardar y cargar estado / reiniciar / salir; online = continuar / reiniciar / salir */
             int xr = solo_menu(role >= 0, role == 0);
             if (xr == 1) { user_exit = 1; logf_("salida pedida por el jugador (R2) en frame %u", (unsigned)frame); goto out; }
+            if (xr == 5 && role == -1) {          /* v2.9: MULTITAP si/no (solo juego local): se guarda por juego y se reinicia el juego */
+                g_tap = !g_tap; tap_set(g_tap); g_tap_restart = 1;
+                logf_("multitap %s para este juego (crc %08X): reinicio el juego", g_tap ? "ACTIVADO" : "DESACTIVADO", (unsigned)g_romcrc);
+                goto out;
+            }
             if (xr == 3 && role == 0) { if (!gsw_ask_host()) peer_gone = 1; }       /* v1.9.2: cambiar de juego (solo el host) */
             if (xr == 2) {
                 if (role >= 0) {
@@ -6077,6 +6122,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
         if (role == -1) {
             p1 = local_bits(0, 0, frame);
             p2 = local_bits(1, 1, frame);
+            if (g_tap) local_bits_extra(&p3, &p4, frame);      /* v2.9: mandos 3 y 4 solo con el multitap del juego local */
         } else if (role == -2) {
             p1 = frame >= (uint32_t)D ? local_bits(0, 0, frame - D) : 0;
             p2 = frame >= (uint32_t)D ? local_bits(0, 1, frame - D) : 0;
@@ -6155,7 +6201,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
           if (b && role == 1 && frame >= (uint32_t)atoi(b) && frame < (uint32_t)atoi(b) + 30) p1 ^= 0xFF; }
 #endif
         g_vid_fresh = 0;
-        step_frame(p1, p2);
+        if (role == -1 && g_tap) step_frame4(p1, p2, p3, p4); else step_frame(p1, p2);      /* v2.9: con multitap, 4 mandos */
         shot_poll();                                                     /* v2.1: recoge la captura que se guardaba en el hilo */
         if (g_shot_req && g_vid_fresh) { g_shot_req = 0; shot_do(); }   /* v1.9.6: captura limpia: g_fb todavia no tiene textos */
 
@@ -6456,7 +6502,7 @@ static void ui_show(const char *l1, const char *l2, const char *l3)
         return;
     }
     ui_clear();
-    ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+    ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
     if (l1) ui_center(90, l1, 1, 0xFFFFFFFF);
     if (l2) ui_center(110, l2, 1, 0xFFC0C0FF);
     if (l3) ui_center(130, l3, 1, 0xFFC0C0FF);
@@ -8075,7 +8121,7 @@ static void ui_options(void)
 
 static int ui_menu(void)
 {
-    static const char *items[6] = { "ELEGIR ROM", "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "SOLO - 2 MANDOS", "MULTIJUGADOR DE 4", "OPCIONES" };
+    static const char *items[6] = { "ELEGIR ROM", "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "JUEGO LOCAL", "MULTIJUGADOR DE 4", "OPCIONES" };
     static const int modes[6] = { MODE_ROM, MODE_HOST, MODE_JOIN, MODE_SOLO, MODE_FOUR, MODE_OPT };   /* mismo orden que items */
     int i;
     g_stage = "menu";
@@ -8122,7 +8168,7 @@ static int ui_menu(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         if (g_rom) {
             fit_name(nm, sizeof nm, g_rom_name, 34);
@@ -8180,7 +8226,7 @@ static int ui_menu4(void)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
         ui_center(46, "MULTIJUGADOR DE 4 (FOUR SCORE)", 1, 0xFFC0C0FF);
         ui_center(66, "HOST: MANDOS 1 Y 2", 1, 0xFF80FF80);
         ui_center(80, "EL QUE SE UNE: MANDOS 3 Y 4", 1, 0xFF80FF80);
@@ -8255,7 +8301,7 @@ static int ui_enter_code(char *out)
             continue;
         }
         ui_clear();
-        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
         ui_center(60, "ESCRIBE EL CODIGO DEL HOST", 1, 0xFFFFFFFF);
         for (i = 0; i < 10; i++) {
             char c[2] = { (char)('0' + d[i]), 0 };
@@ -8361,7 +8407,7 @@ static int run_host_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
         ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8512,7 +8558,7 @@ static int run_host4_inner(void)
             present();
         } else {
         ui_clear();
-        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
         ui_center(64, "SALA DE 4 - TU CODIGO:", 1, 0xFFFFFFFF);
         { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
         ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
@@ -8586,12 +8632,23 @@ static int run_client4(void)
 
 static int run_solo(void)
 {
-    if (!core_load()) return 0;
-    sram_begin();                         /* v1.9: carga el guardado de bateria (si el juego lo usa) */
-    session_loop(-1, 0, g_maxframes);
-    sram_save(0);                         /* v1.9: guarda al salir (si cambio) */
-    g_sram_on = 0;
-    core_unload();
+    int again;
+    do {
+        again = 0;
+        g_tap = tap_get();                /* v2.9: multitap guardado para este juego (por defecto NO = 2 mandos normales, como siempre) */
+        g_four = g_tap;                   /* el nucleo solo pasa los puertos 3 y 4 si g_four vale 1 (como en el modo de 4) */
+        if (g_tap) logf_("JUEGO LOCAL: multitap (Four Score, hasta 4 mandos)");
+        if (!(g_tap ? core_load4() : core_load())) { g_tap = 0; g_four = 0; return 0; }
+        sram_begin();                     /* v1.9: carga el guardado de bateria (si el juego lo usa) */
+        g_tap_restart = 0;
+        session_loop(-1, 0, g_maxframes);
+        sram_save(0);                     /* v1.9: guarda al salir (si cambio) */
+        g_sram_on = 0;
+        core_unload();
+        again = g_tap_restart && g_running;      /* v2.9: el menu R3 cambio el multitap: se vuelve a cargar el juego */
+        g_tap_restart = 0;
+    } while (again);
+    g_tap = 0; g_four = 0;
     return 1;
 }
 
@@ -8618,7 +8675,7 @@ static void app_prepare(const char *argv0)
         rename(p, q);                     /* conserva el log de la vez anterior */
         g_log = fopen(p, "w");
     }
-    logf_("NesNet v2.7 (trucos en SOLO (carpeta cheats, menu R2); los .zip se leen solos sin la .nes suelta; mensaje del USB completo; captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
+    logf_("NesNet v2.9 (JUEGO LOCAL: multitap si/no por juego en el menu R3, hasta 4 mandos con Four Score; trucos en SOLO (carpeta cheats, menu R2); los .zip se leen solos sin la .nes suelta; mensaje del USB completo; captura guardada en segundo plano sin pausa en online; visor de capturas con marcar R1: borrar y copiar al USB solo las marcadas; menu sin la linea falsa de O; capturas en PNG comprimido y visor en OPCIONES > CAPTURAS: ver, borrar y copiar al USB; ROMs en .zip; al cerrar el menu R3 los botones apretados no llegan al juego; barras con mosaico, fondo del menu R3 sin estirar; caratulas en ELEGIR ROM (USRDIR/covers, .png); menus en 1280x720 con fuente DejaVu Bold y fondo mosaico; L2 = captura de pantalla limpia en PNG; menu en partida con R3; 6 ranuras de estado; guardar/cargar estado online (host); O sale al XMB; menus siempre a pantalla completa; codigo de sala guardado al unirse) - dir=%s", g_dir);
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
     opts_load();                          /* v1.8.2: pantalla y mandos guardados en opciones.txt */
@@ -8670,7 +8727,7 @@ static int app_main(const char *argv0)
             ok = sub == MODE_HOST ? run_host4() : run_client4();
             choice = -1;
         } else {
-        logf_("modo elegido: %s", choice == MODE_SOLO ? "SOLO (2 mandos)" : choice == MODE_HOST ? "CREAR SALA (host)" : "UNIRSE (cliente)");
+        logf_("modo elegido: %s", choice == MODE_SOLO ? "JUEGO LOCAL (multitap por juego)" : choice == MODE_HOST ? "CREAR SALA (host)" : "UNIRSE (cliente)");
         g_err = "";
         if (choice == MODE_SOLO) ok = run_solo();
         else if (choice == MODE_HOST) ok = run_host();
@@ -8753,10 +8810,10 @@ int main(int argc, char **argv)
 
     if (argc >= 3 && !strcmp(argv[1], "--ui")) {
         char p[300];
-        static const char *items[3] = { "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "SOLO - 2 MANDOS" };
+        static const char *items[3] = { "CREAR SALA (HOST)", "UNIRSE A UNA SALA", "JUEGO LOCAL" };
         int i;
         ui_clear();
-        ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+        ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
         ui_center(46, "NES CON NETPLAY PARA PS3", 1, 0xFFC0C0FF);
         for (i = 0; i < 3; i++) {
             char line[40];
@@ -8769,7 +8826,7 @@ int main(int argc, char **argv)
             code_encode(((uint32_t)181 << 24) | (45u << 16) | (200u << 8) | 17u, 7777, code);
             if (hr_usable()) hr_room_screen("SALA DE 4 (HOST)", code, "puerto 7777", "UPNP: PUERTO ABIERTO", 0xFF80FF80u); else {
             ui_clear();
-            ui_center(20, "NESNET V2.2", 2, 0xFFFFD040);
+            ui_center(20, "NESNET V2.9", 2, 0xFFFFD040);
             ui_center(64, "TU CODIGO DE SALA:", 1, 0xFFFFFFFF);
             { char pc[24]; code_pretty(code, pc); ui_center(84, pc, 2, 0xFFFFFF40); }
             ui_center(116, "DASELO A TU AMIGO", 1, 0xFFC0C0FF);
